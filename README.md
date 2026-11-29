@@ -48,10 +48,12 @@ A GitHub Action to manage CORS (Cross-Origin Resource Sharing) rules for Azure B
 
 | Input | Description | Required | Default |
 |-------|-------------|----------|---------|
-| `action` | Action to perform: `add` or `remove` | Yes | - |
+| `action` | Action to perform: `add`, `remove`, or `prune` | Yes | - |
 | `storage-account` | Azure Storage account name | Yes | - |
 | `storage-account-key` | Azure Storage account key. If empty, retrieved with the signed-in Azure identity. | No | - |
-| `origin` | Origin to add/remove: scheme and host only (trailing slash removed) | Yes | - |
+| `origin` | Origin to add/remove: scheme and host only (trailing slash removed). Required for `add`/`remove`. | No | - |
+| `origin-pattern` | `prune` only: glob for origins this workflow manages, e.g. `https://myapp-*.azurestaticapps.net` | No | - |
+| `keep-origins` | `prune` only: comma- or newline-separated origins to keep | No | - |
 | `methods` | Allowed HTTP methods (space or comma-separated) | No | `DELETE GET HEAD MERGE OPTIONS POST PUT` |
 | `allowed-headers` | Allowed headers pattern | No | `*` |
 | `exposed-headers` | Exposed headers pattern | No | `*` |
@@ -221,6 +223,26 @@ jobs:
             --environment-name "${{ steps.find-slot.outputs.slot }}" \
             --yes
 ```
+
+### Prune Stale Preview Origins
+
+Removes every origin matching `origin-pattern` that isn't in `keep-origins`, in one update. Use it
+with the hostnames of environments that still exist, so origins of deleted previews are cleaned up
+even if a removal step was missed:
+
+```yaml
+- name: Prune CORS for deleted previews
+  uses: jamesconsultingllc/manage-storage-cors-action@v1
+  with:
+    action: prune
+    storage-account: mystorageaccount
+    origin-pattern: https://myapp-*.azurestaticapps.net
+    keep-origins: ${{ steps.envs.outputs.origins }}
+```
+
+The pattern must start with a scheme and host characters (`https://*` is rejected), so it can
+never remove unrelated origins. Origins outside the pattern, such as your production domain, are
+never touched.
 
 ## Behavior Details
 

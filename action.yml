@@ -7,7 +7,7 @@ branding:
 
 inputs:
   action:
-    description: 'Action to perform: "add" or "remove"'
+    description: 'Action to perform: "add", "remove", or "prune" (remove origins matching origin-pattern that are not in keep-origins)'
     required: true
   storage-account:
     description: 'Azure Storage account name'
@@ -17,8 +17,17 @@ inputs:
     required: false
     default: ''
   origin:
-    description: 'Origin to add/remove: scheme and host only, e.g. https://myapp.azurestaticapps.net (a trailing slash is removed)'
-    required: true
+    description: 'Origin to add/remove: scheme and host only, e.g. https://myapp.azurestaticapps.net (a trailing slash is removed). Required for add and remove.'
+    required: false
+    default: ''
+  origin-pattern:
+    description: 'prune only: glob for origins this workflow manages, e.g. https://myapp-*.azurestaticapps.net. Must start with a scheme and host characters.'
+    required: false
+    default: ''
+  keep-origins:
+    description: 'prune only: comma- or newline-separated origins to keep even if they match origin-pattern'
+    required: false
+    default: ''
   methods:
     description: 'Allowed HTTP methods (space or comma-separated). Valid: DELETE, GET, HEAD, MERGE, OPTIONS, POST, PUT, PATCH, CONNECT, TRACE. Prefer only the methods your app needs.'
     required: false
@@ -56,16 +65,24 @@ runs:
         ALLOWED_HEADERS: ${{ inputs.allowed-headers }}
         EXPOSED_HEADERS: ${{ inputs.exposed-headers }}
         MAX_AGE: ${{ inputs.max-age }}
+        ORIGIN_PATTERN: ${{ inputs.origin-pattern }}
+        KEEP_ORIGINS: ${{ inputs.keep-origins }}
       run: |
         set -euo pipefail
 
-        if [[ "$ACTION" != "add" ]] && [[ "$ACTION" != "remove" ]]; then
-          echo "::error::Invalid action: $ACTION. Must be 'add' or 'remove'"
+        if [[ "$ACTION" != "add" ]] && [[ "$ACTION" != "remove" ]] && [[ "$ACTION" != "prune" ]]; then
+          echo "::error::Invalid action: $ACTION. Must be 'add', 'remove' or 'prune'"
           exit 1
         fi
 
         ORIGIN="${ORIGIN%/}"
-        if [[ "$ORIGIN" != "*" ]] && [[ ! "$ORIGIN" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+        if [[ "$ACTION" == "prune" ]]; then
+          # Require a literal scheme and host prefix so a pattern can never match every origin.
+          if [[ ! "$ORIGIN_PATTERN" =~ ^https?://[A-Za-z0-9-]+ ]]; then
+            echo "::error::prune needs origin-pattern starting with a scheme and host, e.g. https://myapp-*.azurestaticapps.net"
+            exit 1
+          fi
+        elif [[ "$ORIGIN" != "*" ]] && [[ ! "$ORIGIN" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
           echo "::error::Invalid origin '$ORIGIN'. Use a scheme and host only, e.g. https://myapp.azurestaticapps.net"
           exit 1
         fi
@@ -89,7 +106,11 @@ runs:
         export AZURE_STORAGE_ACCOUNT="$STORAGE_ACCOUNT"
         export AZURE_STORAGE_KEY="$STORAGE_ACCOUNT_KEY"
 
-        echo "Managing CORS for origin: $ORIGIN (action: $ACTION)"
+        if [[ "$ACTION" == "prune" ]]; then
+          echo "Pruning CORS origins matching: $ORIGIN_PATTERN"
+        else
+          echo "Managing CORS for origin: $ORIGIN (action: $ACTION)"
+        fi
 
         # Azure returns origins, methods and headers as comma-separated strings; normalize them to sorted arrays.
         normalize='def items: if . == null then [] elif type == "array" then . else split(",") end
@@ -140,7 +161,38 @@ runs:
 
         origin_exists=$(jq --arg o "$ORIGIN" 'any(.[]; .origins | index($o) != null)' <<<"$current")
 
-        if [[ "$ACTION" == "add" ]]; then
+        if [[ "$ACTION" == "prune" ]]; then
+          keep=()
+          while IFS= read -r origin; do
+            origin="${origin#"${origin%%[![:space:]]*}"}"
+            origin="${origin%"${origin##*[![:space:]]}"}"
+            origin="${origin%/}"
+            if [[ -n "$origin" ]]; then keep+=("$origin"); fi
+          done < <(tr ',' '\n' <<<"$KEEP_ORIGINS")
+
+          stale=()
+          while IFS= read -r origin; do
+            [[ -z "$origin" ]] && continue
+            # shellcheck disable=SC2053 # the unquoted right-hand side enables glob matching
+            [[ "$origin" == $ORIGIN_PATTERN ]] || continue
+            kept=false
+            for k in "${keep[@]}"; do
+              if [[ "$origin" == "$k" ]]; then kept=true; break; fi
+            done
+            if [[ "$kept" == false ]]; then stale+=("$origin"); fi
+          done < <(jq -r '[.[].origins[]] | unique[]' <<<"$current")
+
+          if [[ ${#stale[@]} -eq 0 ]]; then
+            echo "No stale origins match $ORIGIN_PATTERN"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Removing stale origins: ${stale[*]}"
+          stale_json=$(printf '%s\n' "${stale[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')
+          rewrite_rules "$(jq -c --argjson s "$stale_json" 'map(.origins -= $s) | map(select(.origins | length > 0))' <<<"$current")"
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
+        elif [[ "$ACTION" == "add" ]]; then
           if [[ "$origin_exists" == "true" ]]; then
             echo "CORS rule already exists for $ORIGIN"
             echo "updated=false" >> "$GITHUB_OUTPUT"
