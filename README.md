@@ -9,14 +9,14 @@ A GitHub Action to manage CORS (Cross-Origin Resource Sharing) rules for Azure B
 
 - ➕ **Add CORS Rules** - Add new origins to your storage account
 - ➖ **Remove CORS Rules** - Clean up CORS rules when environments are deleted
-- 🔄 **Auto-Consolidation** - Automatically consolidates origins when Azure's 5-rule limit is reached
-- 🛡️ **Safe Removal** - Preserves other CORS rules when removing a single origin
+- 🔄 **Safe Consolidation** - At Azure's 5-rule limit, adds the origin to an existing rule with identical settings
+- 🛡️ **Safe Removal** - Preserves other CORS rules and restores them if an update fails
 - 📊 **Detailed Logging** - Shows current and final CORS configuration
 
 ## Prerequisites
 
 - Azure CLI must be installed on the runner
-- Storage account key must be provided (typically from secrets)
+- A storage account key (typically from secrets), **or** an Azure CLI login (e.g. `azure/login` with OIDC) whose identity can list the account's keys
 
 ## Quick Start
 
@@ -50,8 +50,8 @@ A GitHub Action to manage CORS (Cross-Origin Resource Sharing) rules for Azure B
 |-------|-------------|----------|---------|
 | `action` | Action to perform: `add` or `remove` | Yes | - |
 | `storage-account` | Azure Storage account name | Yes | - |
-| `storage-account-key` | Azure Storage account key | Yes | - |
-| `origin` | Origin URL to add/remove | Yes | - |
+| `storage-account-key` | Azure Storage account key. If empty, retrieved with the signed-in Azure identity. | No | - |
+| `origin` | Origin to add/remove: scheme and host only (trailing slash removed) | Yes | - |
 | `methods` | Allowed HTTP methods (space or comma-separated) | No | `DELETE GET HEAD MERGE OPTIONS POST PUT` |
 | `allowed-headers` | Allowed headers pattern | No | `*` |
 | `exposed-headers` | Exposed headers pattern | No | `*` |
@@ -228,11 +228,12 @@ jobs:
 
 When you add a CORS rule:
 
-1. **Check Existence** - If the origin already exists in CORS rules, skip (idempotent)
+1. **Check Existence** - If the origin is already in any rule (including rules with several origins), skip (idempotent)
 2. **Count Rules** - Azure allows maximum 5 CORS rules per storage service
 3. **Add or Consolidate**:
    - If < 5 rules: Add as a new rule
-   - If = 5 rules: Consolidate all origins into a single rule
+   - If = 5 rules: Add the origin to an existing rule with the same methods, headers and max age.
+     If none matches, fail rather than change the permissions of other origins.
 
 ### Removing Rules
 
@@ -240,18 +241,21 @@ When you remove a CORS rule:
 
 1. **Check Existence** - If origin doesn't exist, skip (idempotent)
 2. **Clear All Rules** - Azure doesn't support partial deletion
-3. **Re-add Remaining** - Re-add all rules except the one being removed
+3. **Re-add Remaining** - Re-add every other rule with its original settings, removing the origin from
+   rules that list several origins
+4. **Restore on Failure** - If re-adding fails, the previous rules are restored and the step fails
 
 ### Azure CORS Rule Limit
 
 Azure Blob Storage allows a maximum of **5 CORS rules** per service. This action automatically handles this limit:
 
-- When adding a 6th origin, all origins are consolidated into a single rule
+- When adding a 6th origin, it joins an existing rule with identical settings
 - Each rule can have multiple comma-separated origins
+- Rules with different settings are never merged, so no origin gains methods or headers
 
 ### Graceful Degradation
 
-If `storage-account-key` is not provided:
+If `storage-account-key` is not provided and the key can't be retrieved with an Azure login:
 - Action logs a warning and exits successfully
 - Returns `cors-updated=false`
 - Useful for environments where storage isn't configured
@@ -260,7 +264,10 @@ If `storage-account-key` is not provided:
 
 | Scenario | Behavior |
 |----------|----------|
-| Storage key missing | Warning logged, action succeeds |
+| Storage key missing and not retrievable | Warning logged, action succeeds |
+| Invalid origin or max-age | Error, exit code 1 |
+| 5 rules and no rule with matching settings | Error, rules unchanged |
+| Update fails after rules were cleared | Previous rules restored, exit code 1 |
 | Origin already exists (add) | Skip, return `updated=false` |
 | Origin doesn't exist (remove) | Skip, return `updated=false` |
 | Invalid action | Error, exit code 1 |
@@ -269,8 +276,15 @@ If `storage-account-key` is not provided:
 ## Requirements
 
 - GitHub Actions runner with `bash` and `jq` installed (included in ubuntu-latest)
-- Azure Storage account access key
+- Azure Storage account access key, or an Azure login that can list it
 - Azure CLI installed (included in ubuntu-latest)
+
+## Security
+
+- The key is masked in logs and passed to the Azure CLI through `AZURE_STORAGE_KEY`, not as a
+  command-line argument.
+- The default methods and `*` headers are broad. Pass only what your app needs, for example
+  `methods: PUT OPTIONS` and specific `allowed-headers` for browser uploads.
 
 ## Related Actions
 

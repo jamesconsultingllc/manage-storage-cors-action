@@ -1,5 +1,5 @@
 name: 'Manage Azure Storage CORS'
-description: 'Add or remove CORS rules for Azure Blob Storage. Requires Azure CLI login before use.'
+description: 'Add or remove CORS rules for Azure Blob Storage. Requires the Azure CLI; an Azure login is needed only when no account key is provided.'
 author: 'James Consulting LLC'
 branding:
   icon: 'globe'
@@ -13,21 +13,22 @@ inputs:
     description: 'Azure Storage account name'
     required: true
   storage-account-key:
-    description: 'Azure Storage account key'
-    required: true
+    description: 'Azure Storage account key. If empty, the key is retrieved with the signed-in Azure CLI identity (requires permission to list keys); if that also fails, the step is skipped with a warning.'
+    required: false
+    default: ''
   origin:
-    description: 'Origin URL to add/remove (e.g., https://myapp.azurestaticapps.net)'
+    description: 'Origin to add/remove: scheme and host only, e.g. https://myapp.azurestaticapps.net (a trailing slash is removed)'
     required: true
   methods:
-    description: 'Allowed HTTP methods (space or comma-separated). Valid: DELETE, GET, HEAD, MERGE, OPTIONS, POST, PUT, PATCH, CONNECT, TRACE'
+    description: 'Allowed HTTP methods (space or comma-separated). Valid: DELETE, GET, HEAD, MERGE, OPTIONS, POST, PUT, PATCH, CONNECT, TRACE. Prefer only the methods your app needs.'
     required: false
     default: 'DELETE GET HEAD MERGE OPTIONS POST PUT'
   allowed-headers:
-    description: 'Allowed headers'
+    description: 'Allowed request headers (comma-separated). Prefer the specific headers your app sends.'
     required: false
     default: '*'
   exposed-headers:
-    description: 'Exposed headers'
+    description: 'Exposed response headers (comma-separated)'
     required: false
     default: '*'
   max-age:
@@ -56,149 +57,134 @@ runs:
         EXPOSED_HEADERS: ${{ inputs.exposed-headers }}
         MAX_AGE: ${{ inputs.max-age }}
       run: |
-        if [[ -z "$STORAGE_ACCOUNT_KEY" ]]; then
-          echo "::warning::Storage account key not provided, skipping CORS management"
-          echo "updated=false" >> "$GITHUB_OUTPUT"
-          exit 0
+        set -euo pipefail
+
+        if [[ "$ACTION" != "add" ]] && [[ "$ACTION" != "remove" ]]; then
+          echo "::error::Invalid action: $ACTION. Must be 'add' or 'remove'"
+          exit 1
         fi
+
+        ORIGIN="${ORIGIN%/}"
+        if [[ "$ORIGIN" != "*" ]] && [[ ! "$ORIGIN" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+          echo "::error::Invalid origin '$ORIGIN'. Use a scheme and host only, e.g. https://myapp.azurestaticapps.net"
+          exit 1
+        fi
+        if [[ ! "$MAX_AGE" =~ ^[0-9]+$ ]]; then
+          echo "::error::max-age must be a whole number of seconds"
+          exit 1
+        fi
+
+        if [[ -z "$STORAGE_ACCOUNT_KEY" ]]; then
+          if STORAGE_ACCOUNT_KEY=$(az storage account keys list --account-name "$STORAGE_ACCOUNT" --query '[0].value' -o tsv 2>/dev/null) \
+            && [[ -n "$STORAGE_ACCOUNT_KEY" ]]; then
+            echo "Retrieved the storage account key with the signed-in Azure identity"
+          else
+            echo "::warning::Storage account key not provided and could not be retrieved, skipping CORS management"
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        fi
+        echo "::add-mask::$STORAGE_ACCOUNT_KEY"
+        # The Azure CLI reads these, which keeps the key out of command-line arguments.
+        export AZURE_STORAGE_ACCOUNT="$STORAGE_ACCOUNT"
+        export AZURE_STORAGE_KEY="$STORAGE_ACCOUNT_KEY"
 
         echo "Managing CORS for origin: $ORIGIN (action: $ACTION)"
 
-        # Get current CORS rules
-        CORS_RULES=$(az storage cors list \
-          --account-name "$STORAGE_ACCOUNT" \
-          --account-key "$STORAGE_ACCOUNT_KEY" \
-          --services b \
-          -o json 2>/dev/null || echo "[]")
+        # Azure returns origins, methods and headers as comma-separated strings; normalize them to sorted arrays.
+        normalize='def items: if . == null then [] elif type == "array" then . else split(",") end
+                     | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0));
+                   map({origins: (.AllowedOrigins | items),
+                        methods: (.AllowedMethods | items | map(ascii_upcase) | unique),
+                        allowedHeaders: (.AllowedHeaders | items | unique),
+                        exposedHeaders: (.ExposedHeaders | items | unique),
+                        maxAge: (.MaxAgeInSeconds // 0)})'
 
+        raw_rules=$(az storage cors list --services b -o json)
+        current=$(jq -c "$normalize" <<<"$raw_rules")
         echo "Current CORS rules:"
-        echo "$CORS_RULES" | jq '.'
+        jq '.' <<<"$current"
+
+        add_rule() {
+          local rule="$1"
+          local -a origins methods allowed exposed args
+          mapfile -t origins < <(jq -r '.origins[]' <<<"$rule")
+          mapfile -t methods < <(jq -r '.methods[]' <<<"$rule")
+          mapfile -t allowed < <(jq -r '.allowedHeaders[]' <<<"$rule")
+          mapfile -t exposed < <(jq -r '.exposedHeaders[]' <<<"$rule")
+          args=(--services b --origins "${origins[@]}" --methods "${methods[@]}" --max-age "$(jq -r '.maxAge' <<<"$rule")")
+          if [[ ${#allowed[@]} -gt 0 ]]; then args+=(--allowed-headers "${allowed[@]}"); fi
+          if [[ ${#exposed[@]} -gt 0 ]]; then args+=(--exposed-headers "${exposed[@]}"); fi
+          az storage cors add "${args[@]}"
+        }
+
+        # Replaces every blob CORS rule. set -e does not apply inside a function used as a condition, hence || return.
+        apply_rules() {
+          local rules="$1" count i
+          az storage cors clear --services b || return 1
+          count=$(jq 'length' <<<"$rules")
+          for ((i = 0; i < count; i++)); do
+            add_rule "$(jq -c ".[$i]" <<<"$rules")" || return 1
+          done
+        }
+
+        rewrite_rules() {
+          if ! apply_rules "$1"; then
+            echo "::error::Updating CORS rules failed. Restoring the previous rules."
+            if ! apply_rules "$current"; then
+              echo "::error::Restoring the previous CORS rules failed. Recreate them manually: $raw_rules"
+            fi
+            exit 1
+          fi
+        }
+
+        origin_exists=$(jq --arg o "$ORIGIN" 'any(.[]; .origins | index($o) != null)' <<<"$current")
 
         if [[ "$ACTION" == "add" ]]; then
-          # Check if origin already exists (using capitalized property names from Azure)
-          ORIGIN_EXISTS=$(echo "$CORS_RULES" | jq -r --arg url "$ORIGIN" \
-            '[.[].AllowedOrigins] | flatten | any(. == $url)' 2>/dev/null || echo "false")
-
-          if [[ "$ORIGIN_EXISTS" == "true" ]]; then
+          if [[ "$origin_exists" == "true" ]]; then
             echo "CORS rule already exists for $ORIGIN"
             echo "updated=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          echo "Adding CORS rule for $ORIGIN"
-
-          # Convert comma-separated methods to space-separated if needed (Azure CLI expects spaces)
-          if [[ "$METHODS" == *","* ]]; then
-            METHODS=$(echo "$METHODS" | tr ',' ' ')
+          new_rule=$(jq -nc --arg o "$ORIGIN" --arg m "$METHODS" --arg a "$ALLOWED_HEADERS" --arg e "$EXPOSED_HEADERS" --argjson age "$MAX_AGE" '
+            def trimmed: map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0));
+            {origins: [$o], methods: ([$m | splits("[ ,]+")] | trimmed | map(ascii_upcase) | unique),
+             allowedHeaders: ($a | split(",") | trimmed | unique), exposedHeaders: ($e | split(",") | trimmed | unique), maxAge: $age}')
+          if [[ $(jq '.methods | length' <<<"$new_rule") -eq 0 ]]; then
+            echo "::error::At least one CORS method is required"
+            exit 1
           fi
 
-          # Count existing rules (Azure allows max 5)
-          RULE_COUNT=$(echo "$CORS_RULES" | jq '. | length' 2>/dev/null || echo "0")
-
-          if [[ $RULE_COUNT -ge 5 ]]; then
-            echo "Maximum CORS rules (5) reached. Consolidating origins..."
-
-            # Extract all unique origins and add new one
-            ALL_ORIGINS=$(echo "$CORS_RULES" | jq -r --arg url "$ORIGIN" \
-              '([.[].AllowedOrigins] | flatten | unique) + [$url] | join(",")' 2>/dev/null)
-
-            # Clear and add consolidated rule
-            az storage cors clear \
-              --account-name "$STORAGE_ACCOUNT" \
-              --account-key "$STORAGE_ACCOUNT_KEY" \
-              --services b
-
-            az storage cors add \
-              --account-name "$STORAGE_ACCOUNT" \
-              --account-key "$STORAGE_ACCOUNT_KEY" \
-              --services b \
-              --methods $METHODS \
-              --origins "$ALL_ORIGINS" \
-              --allowed-headers "$ALLOWED_HEADERS" \
-              --exposed-headers "$EXPOSED_HEADERS" \
-              --max-age "$MAX_AGE"
-
-            echo "Consolidated all origins into single CORS rule"
+          rule_count=$(jq 'length' <<<"$current")
+          if [[ $rule_count -lt 5 ]]; then
+            echo "Adding CORS rule for $ORIGIN"
+            add_rule "$new_rule"
           else
-            # Add as new rule
-            az storage cors add \
-              --account-name "$STORAGE_ACCOUNT" \
-              --account-key "$STORAGE_ACCOUNT_KEY" \
-              --services b \
-              --methods $METHODS \
-              --origins "$ORIGIN" \
-              --allowed-headers "$ALLOWED_HEADERS" \
-              --exposed-headers "$EXPOSED_HEADERS" \
-              --max-age "$MAX_AGE"
+            # Azure allows at most 5 rules. Only merge into a rule with identical settings,
+            # so existing origins never gain methods or headers they did not have.
+            match=$(jq --argjson n "$new_rule" 'map(.methods == $n.methods and .allowedHeaders == $n.allowedHeaders
+                      and .exposedHeaders == $n.exposedHeaders and .maxAge == $n.maxAge) | index(true) // -1' <<<"$current")
+            if [[ "$match" -lt 0 ]]; then
+              echo "::error::Azure's limit of 5 CORS rules is reached and no existing rule has the same methods, headers and max age to merge $ORIGIN into. Remove an unused rule or use matching settings."
+              exit 1
+            fi
+            echo "Maximum CORS rules (5) reached. Adding $ORIGIN to existing rule $((match + 1)), which has identical settings."
+            rewrite_rules "$(jq -c --argjson i "$match" --arg o "$ORIGIN" '.[$i].origins += [$o]' <<<"$current")"
           fi
-
           echo "updated=true" >> "$GITHUB_OUTPUT"
 
-        elif [[ "$ACTION" == "remove" ]]; then
-          # Check if origin exists
-          ORIGIN_EXISTS=$(echo "$CORS_RULES" | jq -r --arg url "$ORIGIN" \
-            '[.[].AllowedOrigins] | flatten | any(. == $url)' 2>/dev/null || echo "false")
-
-          if [[ "$ORIGIN_EXISTS" != "true" ]]; then
+        else
+          if [[ "$origin_exists" != "true" ]]; then
             echo "No CORS rule found for $ORIGIN"
             echo "updated=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          echo "Removing CORS rule for $ORIGIN"
-
-          # Clear all rules
-          az storage cors clear \
-            --account-name "$STORAGE_ACCOUNT" \
-            --account-key "$STORAGE_ACCOUNT_KEY" \
-            --services b
-
-          # Re-add all rules except the one being removed
-          echo "$CORS_RULES" | jq -c '.[]' | while read -r rule; do
-            origins=$(echo "$rule" | jq -r '.AllowedOrigins // empty')
-
-            # Skip if this rule contains only the URL we want to remove
-            if [[ "$origins" == "$ORIGIN" ]]; then
-              echo "Removing rule with origin: $ORIGIN"
-              continue
-            fi
-
-            # If rule has multiple origins, filter out the one to remove
-            if echo "$origins" | grep -q ","; then
-              origins=$(echo "$origins" | tr ',' '\n' | grep -v "^${ORIGIN}$" | tr '\n' ',' | sed 's/,$//')
-            fi
-
-            # Skip if origins became empty
-            if [[ -z "$origins" ]]; then
-              continue
-            fi
-
-            methods=$(echo "$rule" | jq -r '.AllowedMethods // "GET,PUT,POST,DELETE,HEAD,OPTIONS"' | tr -d ' ')
-            allowed_headers=$(echo "$rule" | jq -r '.AllowedHeaders // "*"')
-            exposed_headers=$(echo "$rule" | jq -r '.ExposedHeaders // "*"')
-            max_age=$(echo "$rule" | jq -r '.MaxAgeInSeconds // 3600')
-
-            echo "Re-adding CORS rule for: $origins"
-            az storage cors add \
-              --account-name "$STORAGE_ACCOUNT" \
-              --account-key "$STORAGE_ACCOUNT_KEY" \
-              --services b \
-              --methods $methods \
-              --origins "$origins" \
-              --allowed-headers "$allowed_headers" \
-              --exposed-headers "$exposed_headers" \
-              --max-age "$max_age"
-          done
-
+          echo "Removing $ORIGIN from CORS rules"
+          rewrite_rules "$(jq -c --arg o "$ORIGIN" 'map(.origins -= [$o]) | map(select(.origins | length > 0))' <<<"$current")"
           echo "updated=true" >> "$GITHUB_OUTPUT"
-
-        else
-          echo "::error::Invalid action: $ACTION. Must be 'add' or 'remove'"
-          exit 1
         fi
 
         echo "Final CORS rules:"
-        az storage cors list \
-          --account-name "$STORAGE_ACCOUNT" \
-          --account-key "$STORAGE_ACCOUNT_KEY" \
-          --services b -o table
+        az storage cors list --services b -o table
