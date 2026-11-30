@@ -82,8 +82,11 @@ runs:
             echo "::error::prune needs origin-pattern starting with a scheme and host, e.g. https://myapp-*.azurestaticapps.net"
             exit 1
           fi
-        elif [[ "$ORIGIN" != "*" ]] && [[ ! "$ORIGIN" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
-          echo "::error::Invalid origin '$ORIGIN'. Use a scheme and host only, e.g. https://myapp.azurestaticapps.net"
+        fi
+        # Scheme and host (a DNS name/IPv4 address, or a bracketed IPv6 address) with an optional port.
+        origin_regex='^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]+)?$'
+        if [[ "$ACTION" != "prune" ]] && [[ "$ORIGIN" != "*" ]] && [[ ! "$ORIGIN" =~ $origin_regex ]]; then
+          echo "::error::Invalid origin '$ORIGIN'. Use a scheme and host only, e.g. https://myapp.azurestaticapps.net or https://[2001:db8::1]:8080"
           exit 1
         fi
         if [[ ! "$MAX_AGE" =~ ^[0-9]+$ ]]; then
