@@ -113,8 +113,9 @@ runs:
         fi
 
         # Azure returns origins, methods and headers as comma-separated strings; normalize them to sorted arrays.
-        normalize='def items: if . == null then [] elif type == "array" then . else split(",") end
-                     | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0));
+        # Header names, methods and origins never contain spaces, so split on commas and whitespace alike.
+        normalize='def items: if . == null then [] elif type == "array" then map(splits("[\\s,]+")) else [splits("[\\s,]+")] end
+                     | map(select(length > 0));
                    map({origins: (.AllowedOrigins | items),
                         methods: (.AllowedMethods | items | map(ascii_upcase) | unique),
                         allowedHeaders: (.AllowedHeaders | items | unique),
@@ -149,7 +150,16 @@ runs:
           done
         }
 
+        # Azure has no conditional write for CORS settings. Re-read just before rewriting and stop if another
+        # workflow changed the rules since we read them, rather than overwriting its change. Callers that share a
+        # storage account should still serialize these steps (see README: Concurrency).
         rewrite_rules() {
+          local latest
+          latest=$(az storage cors list --services b -o json | jq -c "$normalize") || { echo "::error::Could not re-read the CORS rules"; exit 1; }
+          if [[ "$latest" != "$current" ]]; then
+            echo "::error::The CORS rules changed while this step was running (another workflow?). Nothing was changed; re-run the step."
+            exit 1
+          fi
           if ! apply_rules "$1"; then
             echo "::error::Updating CORS rules failed. Restoring the previous rules."
             if ! apply_rules "$current"; then
@@ -202,7 +212,7 @@ runs:
           new_rule=$(jq -nc --arg o "$ORIGIN" --arg m "$METHODS" --arg a "$ALLOWED_HEADERS" --arg e "$EXPOSED_HEADERS" --argjson age "$MAX_AGE" '
             def trimmed: map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0));
             {origins: [$o], methods: ([$m | splits("[ ,]+")] | trimmed | map(ascii_upcase) | unique),
-             allowedHeaders: ($a | split(",") | trimmed | unique), exposedHeaders: ($e | split(",") | trimmed | unique), maxAge: $age}')
+             allowedHeaders: ([$a | splits("[ ,]+")] | trimmed | unique), exposedHeaders: ([$e | splits("[ ,]+")] | trimmed | unique), maxAge: $age}')
           if [[ $(jq '.methods | length' <<<"$new_rule") -eq 0 ]]; then
             echo "::error::At least one CORS method is required"
             exit 1

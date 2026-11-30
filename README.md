@@ -240,9 +240,26 @@ even if a removal step was missed:
     keep-origins: ${{ steps.envs.outputs.origins }}
 ```
 
-The pattern must start with a scheme and host characters (`https://*` is rejected), so it can
-never remove unrelated origins. Origins outside the pattern, such as your production domain, are
-never touched.
+`origin-pattern` defines the scope you allow prune to manage: every matching origin that isn't in
+`keep-origins` is removed. It must start with a scheme and at least one host character (`https://*` is
+rejected), but that alone doesn't make it safe: `https://h*` would also match `https://host.production.example`.
+Use a pattern that only preview hosts can match (such as your app's `-<suffix>.azurestaticapps.net`
+previews), and list any matching origins you want to keep, including production ones, in `keep-origins`.
+Origins outside the pattern are never touched.
+
+### Concurrency
+
+Azure can't update CORS rules conditionally, and `add` (at the 5-rule limit), `remove` and `prune` rewrite
+the whole rule set. The action re-reads the rules just before writing and fails if they changed since it
+started, but two workflows can still race in the moment between that check and the write. Serialize every
+job that manages CORS on the same storage account with a shared concurrency group that doesn't cancel
+running jobs:
+
+```yaml
+concurrency:
+  group: storage-cors-mystorageaccount
+  cancel-in-progress: false
+```
 
 ## Behavior Details
 
